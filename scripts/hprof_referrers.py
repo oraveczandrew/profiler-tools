@@ -35,6 +35,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import hprof_mapping
 from hprof_hist import (CLASS_DUMP, HEAP_DUMP, HEAP_DUMP_SEGMENT,
                         INSTANCE_DUMP, OBJECT_ARRAY_DUMP, PRIM_SIZES,
                         _split_spans, default_workers, field_size, scan_top_level,
@@ -56,6 +57,8 @@ def parse_args(argv=None):
                         help='example chain hops toward a root (default: 0 = off)')
     parser.add_argument('--workers', type=int, default=0,
                         help='parallel workers (default: CPU count; 1 = serial)')
+    parser.add_argument('--mapping', default=None,
+                        help='R8/ProGuard mapping.txt to deobfuscate class names')
     return parser.parse_args(argv)
 
 
@@ -348,14 +351,21 @@ def run(args):
     strings, load_classes, heap_spans, n_heap = scan_top_level(data, id_size)
     print(f'heap spans: {len(heap_spans)}', flush=True)
 
-    def name_of(cid):
+    mapping = hprof_mapping.load(args.mapping)
+
+    def raw_name(cid):
         nid = load_classes.get(cid)
         s = strings.get(nid, f'?id={cid}') if nid is not None else f'?class={cid}'
         return s.replace('/', '.')
 
+    def name_of(cid):
+        s = raw_name(cid)
+        return mapping.label(s) if mapping is not None else s
+
     matches = sorted(
         cid for cid, nid in load_classes.items()
         if args.target in strings.get(nid, '')
+        or (mapping is not None and args.target in mapping.class_name(strings.get(nid, '')))
     )
     # Primitive arrays (e.g. '[I') have no LOAD_CLASS entry: match by etype.
     prim_etype = _PRIM_ETYPE.get(args.target)
@@ -366,16 +376,30 @@ def run(args):
     if len(matches) > 1:
         # Class names use slashes but array names use dots
         # ('java/lang/Foo' vs 'java.lang.Object[]'): accept either spelling.
+        # With --mapping the deobfuscated name counts as an exact match too.
         dotted = args.target.replace('.', '/')
         exact = [c for c in matches
-                 if strings.get(load_classes[c], '') in (args.target, dotted)]
+                 if strings.get(load_classes[c], '') in (args.target, dotted)
+                 or (mapping is not None
+                     and mapping.class_name(strings.get(load_classes[c], '')) == args.target)]
         if len(exact) == 1:
             matches = exact
     if len(matches) > 1:
         outer = [c for c in matches
-                 if '$' not in strings.get(load_classes[c], '')]
+                 if '$' not in strings.get(load_classes[c], '')
+                 and '$' not in (mapping.class_name(strings.get(load_classes[c], ''))
+                                 if mapping is not None else '')]
         if len(outer) == 1:
             matches = outer
+    if len(matches) > 1:
+        # Substring targets: prefer the single class whose name ends with the
+        # target (e.g. 'IconPackImpl' vs 'MyIconPackImpl').
+        suffix = [c for c in matches
+                  if strings.get(load_classes[c], '').endswith(args.target)
+                  or (mapping is not None
+                      and mapping.class_name(strings.get(load_classes[c], '')).endswith(args.target))]
+        if len(suffix) == 1:
+            matches = suffix
     if not matches and prim_etype is None:
         sys.exit(f'no class matching {args.target!r}')
     if len(matches) > 1:
@@ -491,8 +515,11 @@ def run(args):
     if stopped:
         print(f'{stopped} segments stopped early in pass 3', flush=True)
 
-    def field_name(nid):
-        return strings.get(nid, f'?name={nid}').split('/')[-1]
+    def field_name(nid, owner_cid=None):
+        field = strings.get(nid, f'?name={nid}').split('/')[-1]
+        if mapping is not None and owner_cid is not None:
+            return mapping.field_name(mapping.class_name(raw_name(owner_cid)), field)
+        return field
 
     total_refs = sum(counts.values())
     print(f'incoming references: {total_refs}', flush=True)
@@ -501,11 +528,11 @@ def run(args):
         roid, toid, field = examples[cid]
         kind, detail = field
         if kind == 'static':
-            where = f'static {field_name(detail)}'
+            where = f'static {field_name(detail, cid)}'
         elif kind == 'index':
             where = f'element[{detail}]'
         else:
-            where = f'.{field_name(detail)}'
+            where = f'.{field_name(detail, cid)}'
         print(f'{c:10d}  {name_of(cid)}  e.g. obj@{roid:x}{where}'
               f' -> obj@{toid:x}', flush=True)
 
@@ -532,13 +559,13 @@ def run(args):
             kind, detail = field
             if kind == 'static':
                 print(f'  [{hop}] static {name_of(rcid)}.'
-                      f'{field_name(detail)} -> obj@{current:x} (root)',
+                      f'{field_name(detail, rcid)} -> obj@{current:x} (root)',
                       flush=True)
                 break
             if kind == 'index':
                 where = f'element[{detail}]'
             else:
-                where = f'.{field_name(detail)}'
+                where = f'.{field_name(detail, rcid)}'
             print(f'  [{hop}] obj@{roid:x} ({name_of(rcid)}){where}'
                   f' -> obj@{current:x}', flush=True)
             if roid in seen:

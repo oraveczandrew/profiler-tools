@@ -29,6 +29,9 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import hprof_mapping
 
 HEAP_DUMP = 0x0C
 HEAP_DUMP_SEGMENT = 0x1C
@@ -56,6 +59,8 @@ def parse_args(argv=None):
                         help='only classes containing this substring')
     parser.add_argument('--workers', type=int, default=0,
                         help='parallel workers (default: CPU count; 1 = serial)')
+    parser.add_argument('--mapping', default=None,
+                        help='R8/ProGuard mapping.txt to deobfuscate class names')
     return parser.parse_args(argv)
 
 
@@ -320,22 +325,198 @@ def run(args):
         print(f'{skipped} segments skipped (unknown tags)', flush=True)
     print(f'top-level heap dumps: {n_heap}, heap bytes counted: {total_bytes}', flush=True)
 
-    def name_of(cid):
-        if cid < 0:
-            return f'primitive-array[{cid}]'
+    mapping = hprof_mapping.load(args.mapping)
+
+    def raw_name(cid):
         nid = load_classes.get(cid)
         s = strings.get(nid, f'?id={cid}') if nid is not None else f'?class={cid}'
         return s.replace('/', '.')
 
+    def name_of(cid):
+        if cid < 0:
+            return f'primitive-array[{cid}]'
+        s = raw_name(cid)
+        return mapping.label(s) if mapping is not None else s
+
     rows = sorted(counts.items(), key=lambda kv: -kv[1][1])
     if args.filter:
-        rows = [(c, v) for c, v in rows if args.filter in name_of(c)]
+        rows = [(c, v) for c, v in rows
+                if args.filter in name_of(c) or args.filter in raw_name(c)]
     print(f'{"instances":>10} {"bytes":>12}  class', flush=True)
     for cid, (cnt, b) in rows[:args.top]:
         print(f'{cnt:10d} {b:12d}  {name_of(cid)}', flush=True)
 
+    # R8 horizontal class merging folds several source classes into one runtime
+    # class; split those rows by the synthetic `$r8$classId` byte.
+    class_id_offsets = find_class_id_offsets(data, heap_spans, id_size, strings,
+                                             load_classes, mapping)
+    if class_id_offsets:
+        split = class_id_split(data, heap_spans, id_size, class_id_offsets)
+        print('\nR8 merged classes ($r8$classId discriminator):', flush=True)
+        ordered = sorted(split.items(),
+                         key=lambda kv: -sum(v[0] for v in kv[1].values()))
+        for cid, values in ordered:
+            if args.filter and args.filter not in name_of(cid) \
+                    and args.filter not in raw_name(cid):
+                continue
+            total = sum(v[0] for v in values.values())
+            print(f'  {name_of(cid)} ({total} instances, '
+                  f'{len(values)} classId values)', flush=True)
+            if mapping is not None:
+                raw_class = strings.get(load_classes.get(cid), '').replace('/', '.')
+                host = mapping.class_name(raw_class)
+                with_fields = mapping.merged_field_owners(host)
+                owners = sorted(mapping.merged_owners(host),
+                                key=lambda o: (o not in with_fields, o))
+                if owners:
+                    shown = owners[:MERGED_NAMES_SHOWN]
+                    more = '' if len(owners) == len(shown) \
+                        else f' (+{len(owners) - len(shown)} more)'
+                    print('    merged members (mapping): ' + ', '.join(shown) + more, flush=True)
+            for value, (cnt, b) in sorted(values.items()):
+                print(f'    $r8$classId={value}: {cnt:8d} instances, {b:10d} bytes',
+                      flush=True)
+        print('  (rows above merge unrelated classes; only one classId value per row '
+              'is the class the name suggests)', flush=True)
 
-ROOT_SIZES = None
+
+# Long merged blocks would drown the histogram; the counts matter more.
+MERGED_NAMES_SHOWN = 8
+
+
+def find_class_id_offsets(data, spans, id_size, strings, load_classes, mapping=None):
+    """{class id: byte offset} for R8's synthetic `$r8$classId` instance field.
+
+    R8 `-classmerging` folds several source classes into one runtime class and
+    tells them apart with a synthetic byte field. Every instance then carries
+    the host class name, so one histogram row can cover several unrelated
+    classes; reading this byte splits such rows. The field is an own field,
+    which ART stores before the superclass block, so its offset is the sum of
+    the own fields declared before it.
+
+    The obfuscator may rename the synthetic field (`a`), so with `--mapping`
+    the original name from the mapping block is checked too.
+    """
+    def read_id(p):
+        return u32_at(data, p) if id_size == 4 else int.from_bytes(data[p:p + 8], 'big')
+
+    offsets = {}
+    for body, bend in spans:
+        p = body
+        while p < bend:
+            sub = data[p]
+            if sub == CLASS_DUMP:
+                q = p + 1
+                cid = read_id(q)
+                q += id_size + 4 + id_size * 4 + id_size * 2 + 4
+                ncp = struct.unpack_from('>H', data, q)[0]
+                q += 2
+                for _ in range(ncp):
+                    q += 2
+                    t = data[q]
+                    q += 1
+                    q += field_size(t, id_size)
+                nsf = struct.unpack_from('>H', data, q)[0]
+                q += 2
+                for _ in range(nsf):
+                    q += id_size
+                    t = data[q]
+                    q += 1
+                    q += field_size(t, id_size)
+                nif = struct.unpack_from('>H', data, q)[0]
+                q += 2
+                raw_class = ''
+                name_id = load_classes.get(cid)
+                if mapping is not None and name_id is not None:
+                    raw_class = strings.get(name_id, '').replace('/', '.')
+                    raw_class = mapping.class_name(raw_class)
+                off = 0
+                for _ in range(nif):
+                    nid = read_id(q)
+                    q += id_size
+                    t = data[q]
+                    q += 1
+                    field = strings.get(nid, '')
+                    original = mapping.field_name(raw_class, field) if raw_class else field
+                    if field.endswith('$r8$classId') or original.endswith('$r8$classId'):
+                        offsets[cid] = off
+                    off += field_size(t, id_size)
+                p = q
+            elif sub == INSTANCE_DUMP:
+                q = p + 1 + id_size + 4 + id_size
+                p = q + 4 + u32_at(data, q)
+            elif sub == OBJECT_ARRAY_DUMP:
+                q = p + 1 + id_size + 4
+                cnt = u32_at(data, q)
+                p = q + 4 + id_size + cnt * id_size
+            elif sub == PRIMITIVE_ARRAY_DUMP:
+                q = p + 1 + id_size + 4
+                cnt = u32_at(data, q)
+                q += 4
+                p = q + 1 + cnt * PRIM_SIZES.get(data[q], 1)
+            else:
+                nxt = skip_root(data, p, bend, id_size)
+                if nxt < 0:
+                    break
+                p = nxt
+    return offsets
+
+
+def class_id_split(data, spans, id_size, class_id_offsets):
+    """{class id: {`$r8$classId` value: [instances, bytes]}} for merged classes."""
+    split = {}
+    for body, bend in spans:
+        p = body
+        while p < bend:
+            sub = data[p]
+            if sub == INSTANCE_DUMP:
+                q = p + 1
+                q += id_size + 4
+                cid = u32_at(data, q) if id_size == 4 else int.from_bytes(data[q:q + 8], 'big')
+                q += id_size
+                size = u32_at(data, q)
+                q += 4
+                off = class_id_offsets.get(cid)
+                if off is not None and off < size:
+                    value = data[q + off]
+                    slot = split.setdefault(cid, {}).setdefault(value, [0, 0])
+                    slot[0] += 1
+                    slot[1] += size
+                p = q + size
+            elif sub == OBJECT_ARRAY_DUMP:
+                q = p + 1 + id_size + 4
+                cnt = u32_at(data, q)
+                q += 4 + id_size
+                p = q + cnt * id_size
+            elif sub == PRIMITIVE_ARRAY_DUMP:
+                q = p + 1 + id_size + 4
+                cnt = u32_at(data, q)
+                q += 4
+                p = q + 1 + cnt * PRIM_SIZES.get(data[q], 1)
+            elif sub == CLASS_DUMP:
+                q = p + 1 + id_size + 4 + id_size * 4 + id_size * 2 + 4
+                ncp = struct.unpack_from('>H', data, q)[0]
+                q += 2
+                for _ in range(ncp):
+                    q += 2
+                    t = data[q]
+                    q += 1
+                    q += field_size(t, id_size)
+                nsf = struct.unpack_from('>H', data, q)[0]
+                q += 2
+                for _ in range(nsf):
+                    q += id_size
+                    t = data[q]
+                    q += 1
+                    q += field_size(t, id_size)
+                nif = struct.unpack_from('>H', data, q)[0]
+                p = q + 2 + nif * (id_size + 1)
+            else:
+                nxt = skip_root(data, p, bend, id_size)
+                if nxt < 0:
+                    break
+                p = nxt
+    return split
 
 
 def skip_root(data, p, bend, id_size):
